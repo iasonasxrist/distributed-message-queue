@@ -79,6 +79,8 @@ def password_matches(user: dict, password: str) -> bool:
 
 
 def check_new_password(password: str) -> None:
+    if password == DEFAULT_PASSWORD:
+        raise HTTPException(status_code=400, detail="The password cannot be the default password")
     if len(password) < MIN_PASSWORD_LENGTH:
         raise HTTPException(status_code=400, detail=f"The password needs at least {MIN_PASSWORD_LENGTH} characters")
 

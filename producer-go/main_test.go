@@ -4,8 +4,12 @@ import (
 	"encoding/json"
 	"errors"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 // The producer (Python or Go) and the consumer must agree on the partition of
@@ -106,5 +110,84 @@ func TestOnlyConnectionFailuresAreRetried(t *testing.T) {
 	}
 	if neverReachedBroker(errors.New("timeout")) {
 		t.Error("an unknown error must not be retried")
+	}
+}
+
+// Each producer must use its own injected client/config and authentication cache.
+func TestProducerAuthenticationIsIsolated(t *testing.T) {
+	for _, role := range []string{"admin", "user"} {
+		t.Run(role, func(t *testing.T) {
+			var calls atomic.Int32
+			auth := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls.Add(1)
+				if r.URL.Path != "/verify" || r.Header.Get("Authorization") != "Bearer same-token" {
+					t.Errorf("unexpected auth request: %s, %q", r.URL.Path, r.Header.Get("Authorization"))
+				}
+				json.NewEncoder(w).Encode(user{Role: role})
+			}))
+			defer auth.Close()
+			producer := NewProducer(Config{
+				AuthEnabled:  true,
+				AuthURL:      auth.URL,
+				AuthCacheFor: time.Minute,
+			}, nil, auth.Client())
+
+			for attempt := 0; attempt < 2; attempt++ {
+				request := httptest.NewRequest(http.MethodPost, "/write/news", nil)
+				request.Header.Set("Authorization", "Bearer same-token")
+				got, ok := producer.currentUser(httptest.NewRecorder(), request)
+				if !ok || got.Role != role {
+					t.Fatalf("currentUser() = %+v, %v; want role %s", got, ok, role)
+				}
+			}
+			if got := calls.Load(); got != 1 {
+				t.Errorf("auth called %d times; want one call followed by a cache hit", got)
+			}
+		})
+	}
+}
+
+func TestProducerMetadataCachesAreIsolated(t *testing.T) {
+	first := NewProducer(Config{}, nil, http.DefaultClient)
+	second := NewProducer(Config{}, nil, http.DefaultClient)
+	for _, item := range []struct {
+		producer *Producer
+		leader   string
+	}{{first, "broker-1"}, {second, "broker-2"}} {
+		data := []byte(`{"partitions":{"0":{"leader":"` + item.leader + `"}}}`)
+		if _, err := item.producer.store("news", data); err != nil {
+			t.Fatal(err)
+		}
+	}
+	first.forget("news")
+	if _, exists := first.topics["news"]; exists {
+		t.Fatal("first producer did not forget its metadata")
+	}
+	if got := *second.topics["news"].Partitions["0"].Leader; got != "broker-2" {
+		t.Fatalf("second producer's leader = %s; want broker-2", got)
+	}
+}
+
+func TestCreateTopicUsesInjectedBroker(t *testing.T) {
+	broker := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/create_topic/news/3" || r.URL.Query().Get("acks") != "majority" {
+			t.Errorf("unexpected broker request: %s %s", r.Method, r.URL)
+		}
+		if r.Header.Get("X-Internal-Token") != "test-internal-token" {
+			t.Error("internal token was not forwarded")
+		}
+		w.WriteHeader(http.StatusCreated)
+		w.Write([]byte(`{"status":"created"}`))
+	}))
+	defer broker.Close()
+	producer := NewProducer(Config{
+		BrokerURL:     broker.URL,
+		InternalToken: "test-internal-token",
+	}, nil, broker.Client())
+	response := httptest.NewRecorder()
+	request := httptest.NewRequest(http.MethodPost, "/create_topic/news/3?acks=majority", nil)
+	producer.Handler().ServeHTTP(response, request)
+	if response.Code != http.StatusCreated || response.Body.String() != `{"status":"created"}` {
+		t.Fatalf("response = %d %s", response.Code, response.Body.String())
 	}
 }
