@@ -21,19 +21,16 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/go-zookeeper/zk"
 )
 
-var (
-	zkConn *zk.Conn
-	acl    = zk.WorldACL(zk.PermAll)
-)
+var acl = zk.WorldACL(zk.PermAll)
 
 // --- topic metadata --------------------------------------------------------------------
 
@@ -79,34 +76,28 @@ func decodeTopic(data []byte) (*topicMeta, error) {
 
 // Topic metadata is kept in memory and refreshed by a ZooKeeper watch, so a
 // write does not have to ask ZooKeeper who the leader is every time.
-var (
-	topics   = map[string]*topicMeta{}
-	watching = map[string]bool{}
-	topicsMu sync.RWMutex
-)
-
 // metadataFor returns a topic's metadata; zk.ErrNoNode if the topic does not exist.
-func metadataFor(topic string) (*topicMeta, error) {
-	if zkConn.State() == zk.StateHasSession { // never trust the copy while cut off from ZooKeeper
-		topicsMu.RLock()
-		cached := topics[topic]
-		topicsMu.RUnlock()
+func (b *Broker) metadataFor(topic string) (*topicMeta, error) {
+	if b.zkConn.State() == zk.StateHasSession { // never trust the copy while cut off from ZooKeeper
+		b.topicsMu.RLock()
+		cached := b.topics[topic]
+		b.topicsMu.RUnlock()
 		if cached != nil {
 			return cached, nil
 		}
 	}
-	topicsMu.Lock()
-	startWatch := !watching[topic]
-	watching[topic] = true
-	topicsMu.Unlock()
+	b.topicsMu.Lock()
+	startWatch := !b.watching[topic]
+	b.watching[topic] = true
+	b.topicsMu.Unlock()
 
 	var data []byte
 	var events <-chan zk.Event
 	var err error
 	if startWatch {
-		data, _, events, err = zkConn.GetW("/topics/" + topic)
+		data, _, events, err = b.zkConn.GetW("/topics/" + topic)
 	} else {
-		data, _, err = zkConn.Get("/topics/" + topic)
+		data, _, err = b.zkConn.Get("/topics/" + topic)
 	}
 	var metadata *topicMeta
 	if err == nil {
@@ -114,46 +105,46 @@ func metadataFor(topic string) (*topicMeta, error) {
 	}
 	if err != nil {
 		if startWatch {
-			forgetTopic(topic)
+			b.forgetTopic(topic)
 		}
 		return nil, err
 	}
-	topicsMu.Lock()
-	topics[topic] = metadata
-	topicsMu.Unlock()
+	b.topicsMu.Lock()
+	b.topics[topic] = metadata
+	b.topicsMu.Unlock()
 	if startWatch {
-		go watchTopic(topic, events)
+		go b.watchTopic(topic, events)
 	}
 	return metadata, nil
 }
 
-func forgetTopic(topic string) {
-	topicsMu.Lock()
-	delete(topics, topic)
-	delete(watching, topic)
-	topicsMu.Unlock()
+func (b *Broker) forgetTopic(topic string) {
+	b.topicsMu.Lock()
+	delete(b.topics, topic)
+	delete(b.watching, topic)
+	b.topicsMu.Unlock()
 }
 
-func watchTopic(topic string, events <-chan zk.Event) {
+func (b *Broker) watchTopic(topic string, events <-chan zk.Event) {
 	for {
 		event := <-events
 		if event.Type == zk.EventNodeDeleted {
-			forgetTopic(topic)
+			b.forgetTopic(topic)
 			return
 		}
-		data, _, next, err := zkConn.GetW("/topics/" + topic)
+		data, _, next, err := b.zkConn.GetW("/topics/" + topic)
 		if err != nil {
-			forgetTopic(topic) // deleted, or ZooKeeper trouble: the next write reads it afresh
+			b.forgetTopic(topic) // deleted, or ZooKeeper trouble: the next write reads it afresh
 			return
 		}
 		metadata, err := decodeTopic(data)
 		if err != nil {
-			forgetTopic(topic)
+			b.forgetTopic(topic)
 			return
 		}
-		topicsMu.Lock()
-		topics[topic] = metadata
-		topicsMu.Unlock()
+		b.topicsMu.Lock()
+		b.topics[topic] = metadata
+		b.topicsMu.Unlock()
 		events = next
 	}
 }
@@ -162,10 +153,10 @@ func watchTopic(topic string, events <-chan zk.Event) {
 // concurrent update: the write only succeeds if nobody else changed the topic
 // in the meantime, otherwise the whole thing is retried. mutate returns false
 // when there is nothing to change.
-func updateTopicMetadata(topic string, mutate func(*topicMeta) bool) error {
+func (b *Broker) updateTopicMetadata(topic string, mutate func(*topicMeta) bool) error {
 	path := "/topics/" + topic
 	for range 20 {
-		data, stat, err := zkConn.Get(path)
+		data, stat, err := b.zkConn.Get(path)
 		if err != nil {
 			return err
 		}
@@ -176,7 +167,7 @@ func updateTopicMetadata(topic string, mutate func(*topicMeta) bool) error {
 		if !mutate(metadata) {
 			return nil
 		}
-		_, err = zkConn.Set(path, metadata.encode(), stat.Version)
+		_, err = b.zkConn.Set(path, metadata.encode(), stat.Version)
 		if errors.Is(err, zk.ErrBadVersion) {
 			continue // someone else updated the topic, start over
 		}
@@ -185,11 +176,11 @@ func updateTopicMetadata(topic string, mutate func(*topicMeta) bool) error {
 	return fmt.Errorf("could not update metadata for %s after 20 attempts", topic)
 }
 
-func ensurePath(path string) error {
+func (b *Broker) ensurePath(path string) error {
 	current := ""
 	for _, part := range strings.Split(strings.Trim(path, "/"), "/") {
 		current += "/" + part
-		if _, err := zkConn.Create(current, nil, 0, acl); err != nil && !errors.Is(err, zk.ErrNodeExists) {
+		if _, err := b.zkConn.Create(current, nil, 0, acl); err != nil && !errors.Is(err, zk.ErrNodeExists) {
 			return err
 		}
 	}
@@ -198,26 +189,24 @@ func ensurePath(path string) error {
 
 // --- joining the cluster ---------------------------------------------------------------
 
-var registerMu sync.Mutex
-
 // register announces this broker with an ephemeral node. After a crash and a
 // quick restart the node of the previous run can still be there until its
 // session times out; wait for it to disappear instead of failing.
-func register(wait time.Duration) error {
-	registerMu.Lock()
-	defer registerMu.Unlock()
-	path := "/brokers/" + brokerID
-	payload, _ := json.Marshal(map[string]string{"host": "http://" + brokerID + ":5000"})
+func (b *Broker) register(wait time.Duration) error {
+	b.registerMu.Lock()
+	defer b.registerMu.Unlock()
+	path := "/brokers/" + b.config.BrokerID
+	payload, _ := json.Marshal(map[string]string{"host": "http://" + b.config.BrokerID + ":5000"})
 	deadline := time.Now().Add(wait)
 	for {
-		_, err := zkConn.Create(path, payload, zk.FlagEphemeral, acl)
+		_, err := b.zkConn.Create(path, payload, zk.FlagEphemeral, acl)
 		if err == nil {
 			return nil
 		}
 		if !errors.Is(err, zk.ErrNodeExists) {
 			return err
 		}
-		if _, stat, statErr := zkConn.Exists(path); statErr == nil && stat != nil && stat.EphemeralOwner == zkConn.SessionID() {
+		if _, stat, statErr := b.zkConn.Exists(path); statErr == nil && stat != nil && stat.EphemeralOwner == b.zkConn.SessionID() {
 			return nil // already registered by this session
 		}
 		if time.Now().After(deadline) {
@@ -228,38 +217,33 @@ func register(wait time.Duration) error {
 	}
 }
 
-func joinCluster() error {
-	conn, sessionEvents, err := zk.Connect(strings.Split(zookeeperHost, ","), sessionTimeout, zk.WithLogInfo(false))
-	if err != nil {
-		return fmt.Errorf("cannot connect to ZooKeeper at %s: %w", zookeeperHost, err)
-	}
-	zkConn = conn
-	if err := ensurePath("/brokers"); err != nil {
+func (b *Broker) joinCluster(sessionEvents <-chan zk.Event) error {
+	if err := b.ensurePath("/brokers"); err != nil {
 		return err
 	}
-	if err := register(30 * time.Second); err != nil {
+	if err := b.register(30 * time.Second); err != nil {
 		return err
 	}
-	if err := ensurePath("/config"); err != nil {
+	if err := b.ensurePath("/config"); err != nil {
 		return err
 	}
 	// If the session is ever lost and replaced, announce this broker again
 	go func() {
 		for event := range sessionEvents {
 			if event.State == zk.StateHasSession {
-				if err := register(30 * time.Second); err != nil {
+				if err := b.register(30 * time.Second); err != nil {
 					log.Printf("could not register again after reconnecting: %v", err)
 				}
 			}
 		}
 	}()
-	go watchBrokers()
-	go watchRetention()
-	if retentionEvery > 0 {
-		go every(retentionEvery, func() { applyRetention(now()) })
+	go b.watchBrokers()
+	go b.watchRetention()
+	if b.config.RetentionEvery > 0 {
+		go every(b.config.RetentionEvery, func() { b.applyRetention(now()) })
 	}
-	if rejoinEvery > 0 {
-		go every(rejoinEvery, func() { monitorNewBroker("") })
+	if b.config.RejoinEvery > 0 {
+		go every(b.config.RejoinEvery, func() { b.monitorNewBroker("") })
 	}
 	return nil
 }
@@ -274,51 +258,46 @@ func now() float64 { return float64(time.Now().UnixNano()) / 1e9 }
 
 // --- brokers arriving and dying ---------------------------------------------------------
 
-var (
-	brokersSet = map[string]bool{}
-	brokersMu  sync.RWMutex
-)
-
-func alive(broker string) bool {
-	brokersMu.RLock()
-	defer brokersMu.RUnlock()
-	return brokersSet[broker]
+func (b *Broker) alive(broker string) bool {
+	b.brokersMu.RLock()
+	defer b.brokersMu.RUnlock()
+	return b.brokersSet[broker]
 }
 
-func watchBrokers() {
+func (b *Broker) watchBrokers() {
 	for {
-		children, _, events, err := zkConn.ChildrenW("/brokers")
+		children, _, events, err := b.zkConn.ChildrenW("/brokers")
 		if err != nil {
 			time.Sleep(time.Second)
 			continue
 		}
-		brokersMu.Lock()
+		b.brokersMu.Lock()
 		var dead, arrived []string
 		current := map[string]bool{}
 		for _, broker := range children {
 			current[broker] = true
-			if !brokersSet[broker] {
+			if !b.brokersSet[broker] {
 				arrived = append(arrived, broker)
 			}
 		}
-		for broker := range brokersSet {
+		for broker := range b.brokersSet {
 			if !current[broker] {
 				dead = append(dead, broker)
 			}
 		}
-		brokersSet = current
-		brokersMu.Unlock()
+		b.brokersSet = current
+		b.brokersMu.Unlock()
 
 		for _, broker := range dead {
-			go monitorDeadBroker(broker)
+			go b.monitorDeadBroker(broker)
 		}
 		if len(arrived) > 0 {
 			sort.Strings(arrived)
 			who := arrived[0]
-			if contains(arrived, brokerID) {
-				who = brokerID
+			if slices.Contains(arrived, b.config.BrokerID) {
+				who = b.config.BrokerID
 			}
-			go monitorNewBroker(who) // one pass is enough however many brokers arrived at once
+			go b.monitorNewBroker(who) // one pass is enough however many brokers arrived at once
 		}
 		<-events
 	}
@@ -327,44 +306,44 @@ func watchBrokers() {
 // monitorDeadBroker makes sure a dead broker is handled exactly once at a time:
 // the brokers race to create /events/dead_broker/<id>/master_executor, ZooKeeper
 // lets one win, and that broker does the repair. The others wait in case it dies too.
-func monitorDeadBroker(dead string) {
+func (b *Broker) monitorDeadBroker(dead string) {
 	deadPath := "/events/dead_broker/" + dead
 	executorPath := deadPath + "/master_executor"
-	if err := ensurePath(deadPath); err != nil {
+	if err := b.ensurePath(deadPath); err != nil {
 		log.Printf("cannot register the death of %s: %v", dead, err)
 		return
 	}
 	for {
-		_, err := zkConn.Create(executorPath, []byte(brokerID), zk.FlagEphemeral, acl)
+		_, err := b.zkConn.Create(executorPath, []byte(b.config.BrokerID), zk.FlagEphemeral, acl)
 		if err == nil {
-			handleDeadBroker(dead, executorPath)
+			b.handleDeadBroker(dead, executorPath)
 			return
 		}
 		if !errors.Is(err, zk.ErrNodeExists) {
 			return // the event was fully cleaned up by another broker, or ZooKeeper is unavailable
 		}
 		// Someone else is the executor: wait until it is done, or dies
-		exists, _, events, err := zkConn.ExistsW(executorPath)
+		exists, _, events, err := b.zkConn.ExistsW(executorPath)
 		if err != nil {
 			return
 		}
 		if exists {
 			<-events
 		}
-		if stillThere, _, _ := zkConn.Exists(deadPath); !stillThere {
+		if stillThere, _, _ := b.zkConn.Exists(deadPath); !stillThere {
 			return
 		}
 	}
 }
 
-func handleDeadBroker(dead, executorPath string) {
+func (b *Broker) handleDeadBroker(dead, executorPath string) {
 	log.Printf("handling the death of %s", dead)
-	topicNames, _, err := zkConn.Children("/topics")
+	topicNames, _, err := b.zkConn.Children("/topics")
 	if err != nil {
 		topicNames = nil
 	}
 	for _, topic := range topicNames {
-		err := updateTopicMetadata(topic, func(m *topicMeta) bool {
+		err := b.updateTopicMetadata(topic, func(m *topicMeta) bool {
 			changed := false
 			for partition, p := range m.Partitions {
 				before, _ := json.Marshal(p)
@@ -375,7 +354,7 @@ func handleDeadBroker(dead, executorPath string) {
 				if p.Leader != nil && *p.Leader == dead {
 					if len(liveISR) > 0 {
 						id, _ := strconv.ParseInt(partition, 10, 64)
-						leader := mostCompleteReplica(topic, id, liveISR)
+						leader := b.mostCompleteReplica(topic, id, liveISR)
 						p.Leader = &leader
 						log.Printf("%s is now leader for %s partition %s", leader, topic, partition)
 					} else {
@@ -400,22 +379,22 @@ func handleDeadBroker(dead, executorPath string) {
 		}
 	}
 	// Remove the event: the executor node, then its parent
-	if err := zkConn.Delete(executorPath, -1); err == nil {
-		zkConn.Delete(filepath.Dir(executorPath), -1)
+	if err := b.zkConn.Delete(executorPath, -1); err == nil {
+		b.zkConn.Delete(filepath.Dir(executorPath), -1)
 	}
 }
 
 // replicaEndOffset is how far a broker's copy of a partition goes, or -1 if it does not answer.
-func replicaEndOffset(broker, topic string, partition int64) int64 {
-	if broker == brokerID {
-		plog, err := partitionLog(topic, partition)
+func (b *Broker) replicaEndOffset(broker, topic string, partition int64) int64 {
+	if broker == b.config.BrokerID {
+		plog, err := b.partitionLog(topic, partition)
 		if err != nil {
 			return -1
 		}
 		return plog.End()
 	}
-	timeout := min(requestTimeout, 2*time.Second)
-	status, body, err := get(fmt.Sprintf("http://%s:5000/offsets/%s/%d", broker, topic, partition), timeout)
+	timeout := min(b.config.RequestTimeout, 2*time.Second)
+	status, body, err := b.get(fmt.Sprintf("http://%s:5000/offsets/%s/%d", broker, topic, partition), timeout)
 	var answer struct {
 		EndOffset *int64 `json:"end_offset"`
 	}
@@ -429,10 +408,10 @@ func replicaEndOffset(broker, topic string, partition int64) int64 {
 // goes furthest. With acks=majority or acks=leader a follower can still be
 // marked in sync while it is a few messages behind; promoting the longest copy
 // keeps every message that was confirmed. Ties go to the first candidate.
-func mostCompleteReplica(topic string, partition int64, candidates []string) string {
+func (b *Broker) mostCompleteReplica(topic string, partition int64, candidates []string) string {
 	best, bestEnd := candidates[0], int64(-1)
 	for _, broker := range candidates {
-		if end := replicaEndOffset(broker, topic, partition); end > bestEnd {
+		if end := b.replicaEndOffset(broker, topic, partition); end > bestEnd {
 			best, bestEnd = broker, end
 		}
 	}
@@ -441,47 +420,45 @@ func mostCompleteReplica(topic string, partition int64, candidates []string) str
 
 // --- rejoining partitions ---------------------------------------------------------------
 
-var rejoinMu sync.Mutex
-
 // needsRejoin is true if this broker should hold the partition but is neither
 // its leader nor an in-sync follower.
-func needsRejoin(p *partitionMeta, mayClaim bool) bool {
-	if !contains(p.PreviousISR, brokerID) {
+func (b *Broker) needsRejoin(p *partitionMeta, mayClaim bool) bool {
+	if !slices.Contains(p.PreviousISR, b.config.BrokerID) {
 		return false
 	}
 	if p.Leader == nil {
 		return mayClaim
 	}
-	if *p.Leader == brokerID {
+	if *p.Leader == b.config.BrokerID {
 		return false
 	}
-	if !alive(*p.Leader) {
+	if !b.alive(*p.Leader) {
 		return false // the leader is down: nothing to copy from yet
 	}
-	return !(contains(p.Followers, brokerID) && contains(p.ISR, brokerID))
+	return !(slices.Contains(p.Followers, b.config.BrokerID) && slices.Contains(p.ISR, b.config.BrokerID))
 }
 
 // monitorNewBroker (re)joins the partitions this broker should hold a copy of.
 // It runs when this broker starts, whenever another broker arrives, and every
 // REJOIN_CHECK_SECONDS: if a leader we could not copy from earlier is back
 // (for example after the whole cluster was stopped), we can copy it now.
-func monitorNewBroker(arrived string) {
-	rejoinMu.Lock()
-	defer rejoinMu.Unlock()
+func (b *Broker) monitorNewBroker(arrived string) {
+	b.rejoinMu.Lock()
+	defer b.rejoinMu.Unlock()
 	// Only a broker that has just started may take over an offline partition.
 	// Otherwise a broker with an older copy could grab it the moment the broker
 	// holding the newest copy comes back.
-	mayClaim := arrived == brokerID
+	mayClaim := arrived == b.config.BrokerID
 
-	if err := ensurePath("/topics"); err != nil {
+	if err := b.ensurePath("/topics"); err != nil {
 		return
 	}
-	topicNames, _, err := zkConn.Children("/topics")
+	topicNames, _, err := b.zkConn.Children("/topics")
 	if err != nil {
 		return
 	}
 	for _, topic := range topicNames {
-		data, _, err := zkConn.Get("/topics/" + topic)
+		data, _, err := b.zkConn.Get("/topics/" + topic)
 		if err != nil {
 			continue
 		}
@@ -496,7 +473,7 @@ func monitorNewBroker(arrived string) {
 		sort.Strings(ids)
 		for _, id := range ids {
 			p := metadata.Partitions[id]
-			if !needsRejoin(p, mayClaim) {
+			if !b.needsRejoin(p, mayClaim) {
 				continue
 			}
 			partition, err := strconv.ParseInt(id, 10, 64)
@@ -506,38 +483,38 @@ func monitorNewBroker(arrived string) {
 			if p.Leader == nil {
 				// The partition went offline because every replica died.
 				// This broker holds a copy, so it brings the partition back.
-				err := updateTopicMetadata(topic, func(m *topicMeta) bool {
+				err := b.updateTopicMetadata(topic, func(m *topicMeta) bool {
 					current := m.Partitions[id]
 					if current == nil || current.Leader != nil {
 						return false
 					}
-					self := brokerID
+					self := b.config.BrokerID
 					current.Leader = &self
-					current.ISR = without(current.ISR, brokerID)
-					current.Followers = without(current.Followers, brokerID)
+					current.ISR = without(current.ISR, b.config.BrokerID)
+					current.Followers = without(current.Followers, b.config.BrokerID)
 					return true
 				})
 				if err == nil {
-					log.Printf("%s took over offline partition %s of %s", brokerID, id, topic)
+					log.Printf("%s took over offline partition %s of %s", b.config.BrokerID, id, topic)
 				}
 				continue
 			}
 			//TODO : No need to get a full snapshot of the partition data, only the missing data (offset difference)
-			if !syncFromLeader(topic, partition, *p.Leader) {
+			if !b.syncFromLeader(topic, partition, *p.Leader) {
 				continue // stay out of the ISR until a sync succeeds
 			}
-			err = updateTopicMetadata(topic, func(m *topicMeta) bool {
+			err = b.updateTopicMetadata(topic, func(m *topicMeta) bool {
 				current := m.Partitions[id]
-				if current == nil || (current.Leader != nil && *current.Leader == brokerID) {
+				if current == nil || (current.Leader != nil && *current.Leader == b.config.BrokerID) {
 					return false
 				}
 				changed := false
-				if !contains(current.Followers, brokerID) {
-					current.Followers = append(current.Followers, brokerID)
+				if !slices.Contains(current.Followers, b.config.BrokerID) {
+					current.Followers = append(current.Followers, b.config.BrokerID)
 					changed = true
 				}
-				if !contains(current.ISR, brokerID) {
-					current.ISR = append(current.ISR, brokerID)
+				if !slices.Contains(current.ISR, b.config.BrokerID) {
+					current.ISR = append(current.ISR, b.config.BrokerID)
 					changed = true
 				}
 				return changed
@@ -550,8 +527,8 @@ func monitorNewBroker(arrived string) {
 }
 
 // syncFromLeader replaces the local copy of a partition with the leader's copy.
-func syncFromLeader(topic string, partition int64, leader string) bool {
-	status, body, err := get(fmt.Sprintf("http://%s:5000/read/%s/%d", leader, topic, partition), requestTimeout)
+func (b *Broker) syncFromLeader(topic string, partition int64, leader string) bool {
+	status, body, err := b.get(fmt.Sprintf("http://%s:5000/read/%s/%d", leader, topic, partition), b.config.RequestTimeout)
 	if err != nil {
 		log.Printf("failed to reach leader %s for %s partition %d: %v", leader, topic, partition, err)
 		return false
@@ -571,7 +548,7 @@ func syncFromLeader(topic string, partition int64, leader string) bool {
 		log.Printf("failed to sync from leader %s for %s partition %d: HTTP %d", leader, topic, partition, status)
 		return false
 	}
-	plog, err := partitionLog(topic, partition)
+	plog, err := b.partitionLog(topic, partition)
 	if err != nil {
 		return false
 	}
@@ -580,8 +557,8 @@ func syncFromLeader(topic string, partition int64, leader string) bool {
 		log.Printf("failed to store the leader's copy of %s partition %d: %v", topic, partition, err)
 		return false
 	}
-	forgetFollowers(topic, partition)
-	log.Printf("%s synchronized %s partition %d from %s", brokerID, topic, partition, leader)
+	b.forgetFollowers(topic, partition)
+	log.Printf("%s synchronized %s partition %d from %s", b.config.BrokerID, topic, partition, leader)
 	return true
 }
 
@@ -597,34 +574,30 @@ type retentionSetting struct {
 	PurgeBefore  map[string]float64 `json:"purge_before"`
 }
 
-var (
-	retention   retentionSetting
-	retentionMu sync.RWMutex
-	partitionRE = regexp.MustCompile(`^partition_(\d+)(\.log)?$`)
-)
+var partitionRE = regexp.MustCompile(`^partition_(\d+)(\.log)?$`)
 
 // retentionCutoff: messages of this topic stored before the returned time may be deleted.
-func retentionCutoff(topic string, at float64) float64 {
-	retentionMu.RLock()
-	defer retentionMu.RUnlock()
-	hours := retentionHours
-	if retention.DefaultHours != nil {
-		hours = *retention.DefaultHours
+func (b *Broker) retentionCutoff(topic string, at float64) float64 {
+	b.retentionMu.RLock()
+	defer b.retentionMu.RUnlock()
+	hours := b.config.RetentionHours
+	if b.retention.DefaultHours != nil {
+		hours = *b.retention.DefaultHours
 	}
-	if own, ok := retention.Topics[topic]; ok {
+	if own, ok := b.retention.Topics[topic]; ok {
 		hours = own
 	}
 	cutoff := 0.0
 	if hours > 0 {
 		cutoff = at - hours*3600
 	}
-	return max(cutoff, retention.PurgeBefore[topic])
+	return max(cutoff, b.retention.PurgeBefore[topic])
 }
 
 // applyRetention deletes expired segments of every partition stored on this broker.
-func applyRetention(at float64) int64 {
+func (b *Broker) applyRetention(at float64) int64 {
 	var removed int64
-	topicDirs, err := os.ReadDir(dataDir)
+	topicDirs, err := os.ReadDir(b.config.DataDir)
 	if err != nil {
 		return 0
 	}
@@ -633,11 +606,11 @@ func applyRetention(at float64) int64 {
 		if !topicDir.IsDir() || !topicNameRE.MatchString(topic) {
 			continue
 		}
-		cutoff := retentionCutoff(topic, at)
+		cutoff := b.retentionCutoff(topic, at)
 		if cutoff <= 0 {
 			continue
 		}
-		entries, err := os.ReadDir(filepath.Join(dataDir, topic))
+		entries, err := os.ReadDir(filepath.Join(b.config.DataDir, topic))
 		if err != nil {
 			continue
 		}
@@ -647,7 +620,7 @@ func applyRetention(at float64) int64 {
 				continue
 			}
 			partition, _ := strconv.ParseInt(match[1], 10, 64)
-			plog, err := partitionLog(topic, partition)
+			plog, err := b.partitionLog(topic, partition)
 			if err != nil {
 				continue
 			}
@@ -665,12 +638,12 @@ func applyRetention(at float64) int64 {
 }
 
 // watchRetention applies the setting at startup and every time it is changed from the console.
-func watchRetention() {
+func (b *Broker) watchRetention() {
 	const path = "/config/retention"
 	for {
-		data, _, events, err := zkConn.GetW(path)
+		data, _, events, err := b.zkConn.GetW(path)
 		if errors.Is(err, zk.ErrNoNode) {
-			exists, _, created, existsErr := zkConn.ExistsW(path)
+			exists, _, created, existsErr := b.zkConn.ExistsW(path)
 			if existsErr != nil {
 				time.Sleep(time.Second)
 				continue
@@ -678,8 +651,8 @@ func watchRetention() {
 			if exists {
 				continue // created between the two calls
 			}
-			setRetention(nil)
-			applyRetention(now())
+			b.setRetention(nil)
+			b.applyRetention(now())
 			<-created
 			continue
 		}
@@ -687,13 +660,13 @@ func watchRetention() {
 			time.Sleep(time.Second)
 			continue
 		}
-		setRetention(data)
-		applyRetention(now())
+		b.setRetention(data)
+		b.applyRetention(now())
 		<-events
 	}
 }
 
-func setRetention(data []byte) {
+func (b *Broker) setRetention(data []byte) {
 	var setting retentionSetting
 	if len(data) > 0 {
 		if err := json.Unmarshal(data, &setting); err != nil {
@@ -701,7 +674,7 @@ func setRetention(data []byte) {
 			return
 		}
 	}
-	retentionMu.Lock()
-	retention = setting
-	retentionMu.Unlock()
+	b.retentionMu.Lock()
+	b.retention = setting
+	b.retentionMu.Unlock()
 }
